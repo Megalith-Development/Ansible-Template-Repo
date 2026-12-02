@@ -14,18 +14,58 @@ on:
   # Allow manual triggering
   workflow_dispatch:
     inputs:
-      tag:
-        description: 'Additional tag for the image (optional)'
+      release_tag:
+        description: 'Release tag (e.g., v1.0.0) - optional'
         required: false
         type: string
+      push_image:
+        description: 'Push image to registry'
+        required: false
+        type: boolean
+        default: true
 
 jobs:
   build:
+    # Use self-hosted runners for private cloud environments
+    # Fallback to ubuntu-latest if self-hosted runners are not available
     runs-on: ubuntu-latest
+    # Uncomment and configure for self-hosted runners:
+    # runs-on: [self-hosted, linux, ansible-builder]
 
     permissions:
       contents: read
       packages: write
+
+    # Environment variables aligned with Red Hat EE builder pattern
+    env:
+      # Destination registry (where built EEs are pushed)
+      EE_REGISTRY: ${{ secrets.DEST_REGISTRY }}
+      EE_REGISTRY_USERNAME: ${{ secrets.DEST_REGISTRY_USERNAME }}
+      EE_REGISTRY_PASSWORD: ${{ secrets.DEST_REGISTRY_PASSWORD }}
+
+      # Source registry (where base images are pulled from)
+      EE_SOURCE_REGISTRY: ${{ secrets.SOURCE_REGISTRY }}
+      EE_SOURCE_REGISTRY_USERNAME: ${{ secrets.SOURCE_REGISTRY_USERNAME }}
+      EE_SOURCE_REGISTRY_PASSWORD: ${{ secrets.SOURCE_REGISTRY_PASSWORD }}
+
+      # Private Automation Hub configuration
+      ANSIBLE_GALAXY_SERVER_URL: ${{ secrets.PRIVATE_AUTOMATION_HUB_URL }}
+      ANSIBLE_GALAXY_SERVER_TOKEN: ${{ secrets.PRIVATE_AUTOMATION_HUB_TOKEN }}
+
+      # Private PyPI configuration
+      PIP_INDEX_URL: ${{ secrets.PRIVATE_PYPI_URL }}
+      PIP_TRUSTED_HOST: ${{ secrets.PRIVATE_PYPI_HOSTNAME }}
+
+      # Custom CA certificate for self-signed certs (base64-encoded)
+      CUSTOM_CA_CERT: ${{ secrets.CUSTOM_CA_CERT }}
+
+      # Build configuration
+      EE_DIR: execution-environment
+      EE_FILE_NAME: execution-environment.yml
+      EE_CONTAINER_RUNTIME: podman
+      EE_BUILDER: ansible-builder
+      EE_VERBOSITY: "3"
+      EE_PUSH_IMAGE: ${{ inputs.push_image || 'true' }}
 
     steps:
       - name: Checkout repository
@@ -41,83 +81,92 @@ jobs:
           python -m pip install --upgrade pip
           pip install ansible-builder
 
-      - name: Log in to Source Registry
-        uses: docker/login-action@v3
-        with:
-          registry: ${{ secrets.SOURCE_REGISTRY }}
-          username: ${{ secrets.SOURCE_REGISTRY_USERNAME }}
-          password: ${{ secrets.SOURCE_REGISTRY_PASSWORD }}
-
-      - name: Log in to Destination Registry
-        uses: docker/login-action@v3
-        with:
-          registry: ${{ secrets.DEST_REGISTRY }}
-          username: ${{ secrets.DEST_REGISTRY_USERNAME }}
-          password: ${{ secrets.DEST_REGISTRY_PASSWORD }}
-
-      - name: Generate image tags
-        id: tags
+      - name: Install Podman (if not available)
         run: |
-          # Convert repository name to lowercase (Docker requirement)
-          IMAGE_NAME=$(echo "${{ github.repository }}" | tr '[:upper:]' '[:lower:]')
-
-          # Generate timestamp-based tag
-          TIMESTAMP_TAG=$(date -u +%Y%m%d-%H%M%S)
-
-          # Build tag list
-          TAGS="${{ secrets.DEST_REGISTRY }}/${IMAGE_NAME}:latest"
-          TAGS="${TAGS},${{ secrets.DEST_REGISTRY }}/${IMAGE_NAME}:${TIMESTAMP_TAG}"
-
-          # Add custom tag if provided
-          if [ -n "${{ inputs.tag }}" ]; then
-            TAGS="${TAGS},${{ secrets.DEST_REGISTRY }}/${IMAGE_NAME}:${{ inputs.tag }}"
+          if ! command -v podman &>/dev/null; then
+            echo "Installing Podman..."
+            sudo apt-get update
+            sudo apt-get install -y podman
+          else
+            echo "Podman already installed"
+            podman --version
           fi
 
-          echo "tags=${TAGS}" >> $GITHUB_OUTPUT
-          echo "timestamp_tag=${TIMESTAMP_TAG}" >> $GITHUB_OUTPUT
-          echo "image_name=${IMAGE_NAME}" >> $GITHUB_OUTPUT
+      - name: Generate image metadata
+        id: meta
+        run: |
+          # Convert repository name to lowercase
+          IMAGE_NAME=$(echo "${{ github.repository }}" | tr '[:upper:]' '[:lower:]')
+
+          # Extract namespace and repo name
+          NAMESPACE=$(echo "${IMAGE_NAME}" | cut -d'/' -f1)
+          REPO=$(echo "${IMAGE_NAME}" | cut -d'/' -f2)
+
+          # Generate build tag
+          TIMESTAMP=$(date -u +%Y%m%d-%H%M%S)
+          SHORT_SHA=$(git rev-parse --short HEAD)
+          BUILD_TAG="build-${TIMESTAMP}-${SHORT_SHA}"
+
+          # Set outputs
+          echo "image_name=${REPO}" >> $GITHUB_OUTPUT
+          echo "image_namespace=${NAMESPACE}" >> $GITHUB_OUTPUT
+          echo "image_full_name=${IMAGE_NAME}" >> $GITHUB_OUTPUT
+          echo "build_tag=${BUILD_TAG}" >> $GITHUB_OUTPUT
+          echo "release_tag=${{ inputs.release_tag }}" >> $GITHUB_OUTPUT
+
+          # Export for scripts
+          echo "EE_IMAGE_NAME=${REPO}" >> $GITHUB_ENV
+          echo "EE_IMAGE_NAMESPACE=${NAMESPACE}" >> $GITHUB_ENV
+          echo "EE_BUILD_TAG=${BUILD_TAG}" >> $GITHUB_ENV
+          echo "EE_RELEASE_TAG=${{ inputs.release_tag }}" >> $GITHUB_ENV
+
+      - name: Pre-build validation
+        working-directory: execution-environment
+        run: |
+          chmod +x scripts/validate.sh scripts/lib/*.sh
+          ./scripts/validate.sh
 
       - name: Build execution environment
         working-directory: execution-environment
         run: |
-          ansible-builder build \
-            --tag ${{ secrets.DEST_REGISTRY }}/${{ steps.tags.outputs.image_name }}:latest \
-            --tag ${{ secrets.DEST_REGISTRY }}/${{ steps.tags.outputs.image_name }}:${{ steps.tags.outputs.timestamp_tag }} \
-            --file execution-environment.yml \
-            --container-runtime docker \
-            --verbosity 3
+          chmod +x scripts/build.sh
 
-      - name: Tag additional versions
-        if: inputs.tag != ''
+          # Run build script (handles authentication, build, and push)
+          ./scripts/build.sh
+
+      - name: Post-build tests
+        working-directory: execution-environment
         run: |
-          docker tag \
-            ${{ secrets.DEST_REGISTRY }}/${{ steps.tags.outputs.image_name }}:latest \
-            ${{ secrets.DEST_REGISTRY }}/${{ steps.tags.outputs.image_name }}:${{ inputs.tag }}
+          chmod +x scripts/test.sh
+          ./scripts/test.sh
 
-      - name: Push images to destination registry
-        run: |
-          docker push ${{ secrets.DEST_REGISTRY }}/${{ steps.tags.outputs.image_name }}:latest
-          docker push ${{ secrets.DEST_REGISTRY }}/${{ steps.tags.outputs.image_name }}:${{ steps.tags.outputs.timestamp_tag }}
-
-          if [ -n "${{ inputs.tag }}" ]; then
-            docker push ${{ secrets.DEST_REGISTRY }}/${{ steps.tags.outputs.image_name }}:${{ inputs.tag }}
-          fi
-
-      - name: Image summary
+      - name: Build summary
+        if: always()
         run: |
           echo "## Execution Environment Build Summary :rocket:" >> $GITHUB_STEP_SUMMARY
           echo "" >> $GITHUB_STEP_SUMMARY
-          echo "**Destination Registry:** ${{ secrets.DEST_REGISTRY }}" >> $GITHUB_STEP_SUMMARY
-          echo "**Image:** ${{ steps.tags.outputs.image_name }}" >> $GITHUB_STEP_SUMMARY
+          echo "**Registry:** \`${EE_REGISTRY}\`" >> $GITHUB_STEP_SUMMARY
+          echo "**Image:** \`${{ steps.meta.outputs.image_full_name }}\`" >> $GITHUB_STEP_SUMMARY
           echo "" >> $GITHUB_STEP_SUMMARY
-          echo "### Tags pushed:" >> $GITHUB_STEP_SUMMARY
+          echo "### Tags" >> $GITHUB_STEP_SUMMARY
+          echo "- \`${{ steps.meta.outputs.build_tag }}\` (build tag)" >> $GITHUB_STEP_SUMMARY
           echo "- \`latest\`" >> $GITHUB_STEP_SUMMARY
-          echo "- \`${{ steps.tags.outputs.timestamp_tag }}\`" >> $GITHUB_STEP_SUMMARY
-          if [ -n "${{ inputs.tag }}" ]; then
-            echo "- \`${{ inputs.tag }}\`" >> $GITHUB_STEP_SUMMARY
+
+          if [ -n "${{ steps.meta.outputs.release_tag }}" ]; then
+            echo "- \`${{ steps.meta.outputs.release_tag }}\` (release)" >> $GITHUB_STEP_SUMMARY
           fi
+
           echo "" >> $GITHUB_STEP_SUMMARY
-          echo "**Pull command:**" >> $GITHUB_STEP_SUMMARY
-          echo "\`\`\`bash" >> $GITHUB_STEP_SUMMARY
-          echo "podman pull ${{ secrets.DEST_REGISTRY }}/${{ steps.tags.outputs.image_name }}:latest" >> $GITHUB_STEP_SUMMARY
-          echo "\`\`\`" >> $GITHUB_STEP_SUMMARY
+
+          if [ "${EE_PUSH_IMAGE}" = "true" ]; then
+            echo "### Pull Commands" >> $GITHUB_STEP_SUMMARY
+            echo "\`\`\`bash" >> $GITHUB_STEP_SUMMARY
+            echo "# Pull latest" >> $GITHUB_STEP_SUMMARY
+            echo "podman pull ${EE_REGISTRY}/${{ steps.meta.outputs.image_full_name }}:latest" >> $GITHUB_STEP_SUMMARY
+            echo "" >> $GITHUB_STEP_SUMMARY
+            echo "# Pull specific build" >> $GITHUB_STEP_SUMMARY
+            echo "podman pull ${EE_REGISTRY}/${{ steps.meta.outputs.image_full_name }}:${{ steps.meta.outputs.build_tag }}" >> $GITHUB_STEP_SUMMARY
+            echo "\`\`\`" >> $GITHUB_STEP_SUMMARY
+          else
+            echo "**Note:** Image built locally but not pushed to registry" >> $GITHUB_STEP_SUMMARY
+          fi

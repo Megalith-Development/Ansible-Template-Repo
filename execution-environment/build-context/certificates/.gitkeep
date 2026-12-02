@@ -1,0 +1,2 @@
+# This directory holds custom CA certificates for private infrastructure
+# Certificates should be added at build time, not committed to the repository

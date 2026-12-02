@@ -66,43 +66,55 @@ options:
   # workdir: /runner
 
 # Additional custom build steps
-# These are executed during the build process at specific stages
-# additional_build_steps:
-#   # Steps to run before installing Galaxy dependencies
-#   prepend_galaxy:
-#     - RUN echo "Running before Galaxy install"
-#     - COPY custom-files /opt/custom
-#
-#   # Steps to run after installing Galaxy dependencies
-#   append_galaxy:
-#     - RUN ansible-galaxy collection list
-#
-#   # Steps to run before the final image stage
-#   prepend_final:
-#     - RUN echo "Preparing final image"
-#
-#   # Steps to run at the end of the final image
-#   append_final:
-#     - RUN chmod -R g+w /runner
-#     - COPY --from=builder /custom-tool /usr/local/bin/
-#     - RUN ln -s /usr/local/bin/custom-tool /usr/bin/custom-tool
+# These inject private cloud configuration at build time
+additional_build_steps:
+  # Steps to run before installing Galaxy dependencies
+  # Inject ansible.cfg with private hub configuration
+  prepend_galaxy:
+    - ARG ANSIBLE_GALAXY_SERVER_URL
+    - ARG ANSIBLE_GALAXY_SERVER_TOKEN
+    - RUN if [ -f /build/configs/ansible.cfg ] && [ -n "$ANSIBLE_GALAXY_SERVER_URL" ]; then \
+        apk add --no-cache gettext || microdnf install -y gettext && \
+        envsubst < /build/configs/ansible.cfg > /etc/ansible/ansible.cfg; \
+      fi
+
+  # Steps to run before the final image stage
+  # Inject pip.conf and custom CA certificates
+  prepend_final:
+    - ARG PIP_INDEX_URL
+    - ARG PIP_TRUSTED_HOST
+    - ARG CUSTOM_CA_CERT
+    - RUN if [ -f /build/configs/pip.conf ] && [ -n "$PIP_INDEX_URL" ]; then \
+        apk add --no-cache gettext || microdnf install -y gettext && \
+        envsubst < /build/configs/pip.conf > /etc/pip.conf; \
+      fi
+    - RUN if [ -n "$CUSTOM_CA_CERT" ]; then \
+        echo "$CUSTOM_CA_CERT" | base64 -d > /etc/pki/ca-trust/source/anchors/custom-ca.crt && \
+        update-ca-trust; \
+      fi
 
 # Build arguments to pass to the container build
-# build_arg_defaults:
-#   # Proxy settings
-#   HTTP_PROXY: 'http://proxy.example.com:8080'
-#   HTTPS_PROXY: 'http://proxy.example.com:8080'
-#   NO_PROXY: 'localhost,127.0.0.1'
-#
-#   # Python package index
-#   PIP_INDEX_URL: 'https://pypi.org/simple'
-#
-#   # Custom build arguments
-#   CUSTOM_VAR: 'value'
+# These support private cloud environments with self-hosted infrastructure
+build_arg_defaults:
+  # Private Automation Hub configuration
+  ANSIBLE_GALAXY_SERVER_URL: ''
+  ANSIBLE_GALAXY_SERVER_TOKEN: ''
+
+  # Private PyPI repository configuration
+  PIP_INDEX_URL: ''
+  PIP_TRUSTED_HOST: ''
+
+  # Custom CA certificate for self-signed certs (base64-encoded)
+  CUSTOM_CA_CERT: ''
+
+  # Proxy settings (if needed)
+  HTTP_PROXY: ''
+  HTTPS_PROXY: ''
+  NO_PROXY: 'localhost,127.0.0.1'
 
 # Additional files to include in the build context
-# additional_build_files:
-#   - src: files/custom-script.sh
-#     dest: configs
-#   - src: files/ansible.cfg
-#     dest: configs
+additional_build_files:
+  - src: ansible.cfg
+    dest: configs
+  - src: build-context/pip.conf
+    dest: configs
